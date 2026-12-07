@@ -21,6 +21,7 @@
   label { display: block; color: var(--muted); margin: 8px 0 4px; }
   input[type=number], input[type=text] { width: 100%; padding: 7px 9px; color: var(--txt);
     background: #0b131b; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  input[type=checkbox] { width: auto; accent-color: var(--accent); }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
   .row > * { flex: 1 1 110px; }
   button { cursor: pointer; border: 1px solid #2f4b63; background: #1d3244; color: var(--txt);
@@ -38,18 +39,28 @@
   table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12.5px; }
   th, td { text-align: left; padding: 5px 7px; border-bottom: 1px solid var(--line); }
   th { color: var(--muted); font-weight: 500; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.hit { color: var(--ok); font-weight: 700; }
+  td.dim, .dim { color: var(--muted); font-weight: 400; }
+  tr.total-row td { border-top: 2px solid var(--line); border-bottom: none; font-weight: 700; }
+  .table-wrap { overflow-x: auto; }
+  .table-wrap table { min-width: 560px; }
   .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11.5px; }
   .tag.ok { background: #0d3327; color: var(--ok); }
   .tag.skip { background: #3b2d0d; color: var(--warn); }
   .timings { margin-top: 6px; color: var(--muted); }
   .timings td:last-child { color: var(--accent); }
   .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+  .checkline { display: flex; gap: 8px; align-items: center; color: var(--muted);
+    font-size: 12.5px; margin-top: 10px; }
+  #sq-diagnosis { white-space: pre-line; background: #0b131b; border: 1px solid var(--line);
+    border-radius: 8px; padding: 9px 11px; margin-top: 10px; font-size: 12.5px; color: #c6d4e1; }
 </style>
 </head>
 <body>
 <header>
   <h1>冷站换档 · 训练回放服务</h1>
-  <p>采集器上报连续步 → 片段池 → 训练器按权重抽批 → TD 误差回写权重。不同回合可交错。</p>
+  <p>采集器上报连续步 → 片段池 → 训练器按权重抽批 → TD 误差回写权重；换档方向逐批核查（实抽 vs 权重期望 vs 等权期望）。</p>
 </header>
 
 <main>
@@ -64,7 +75,11 @@
       <div class="row">
         <div><label>换档前水温</label><input id="tb" type="number" value="26" step="0.1" /></div>
         <div><label>换档后水温</label><input id="ta" type="number" value="25.4" step="0.1" /></div>
-        <div><label>冷机档位</label><input id="mode" type="text" value="2" /></div>
+        <div><label>全程冷机档位</label><input id="mode" type="text" value="2" /></div>
+      </div>
+      <div class="row">
+        <div><label>换档后档位（留空=全程同档）</label><input id="mode-to" type="text" placeholder="如 2" /></div>
+        <div><label>换档起始步（该步起用新档，0-based）</label><input id="shift-at" type="number" value="2" min="0" /></div>
       </div>
       <div class="row">
         <div><label>奖励</label><input id="reward" type="number" value="0.1" step="0.01" /></div>
@@ -78,9 +93,12 @@
       <div class="actions">
         <button class="primary" id="btn-ingest">入池样例回合</button>
         <button id="btn-step">再入池一步</button>
+        <button id="btn-demo-shift">一键载入换档演示数据</button>
         <button id="btn-clear">清空缓冲池</button>
       </div>
-      <div class="hint">每步水温自起始值逐步下降 0.1℃；“末步标记=是”表示该回合在此步结束，不足四步会取短片段。回合结束后应换编号再入池。</div>
+      <label class="checkline"><input type="checkbox" id="demo-reweight" checked />
+        演示数据同时给 4 个非目标片段回填高 TD（权重升到 5.0），制造“轨迹少 + 权重低”对比</label>
+      <div class="hint">每步水温自起始值逐步下降 0.1℃。填写“换档后档位/换档起始步”可生成含相邻换档对的片段，例如 4 步、原档 1、新档 2、起始步 2 → 档位序列 1,1,2,2（含 1→2）。“末步标记=是”时不足四步取短片段；回合结束后请换编号再入池。</div>
       <div class="metrics">
         <div class="metric"><b id="m-steps">0</b><span>池内原始步</span></div>
         <div class="metric"><b id="m-frags">0</b><span>可抽片段</span></div>
@@ -101,12 +119,14 @@
         <button class="primary" id="btn-error">回填误差</button>
         <button id="btn-error-retry">重复回填（步号不变）</button>
       </div>
-      <div class="hint">仅当片段仍在池中，且首次回报或步号大于上次生效值时，权重改为 |TD| + 0.01。</div>
+      <div class="hint">仅当片段仍在池中，且首次回报或步号大于上次生效值时，权重改为 |TD| + 0.01。回写只影响后续抽批；已记录批次仍按抽批当时的权重核对。</div>
       <pre id="error-log">等待操作…</pre>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>片段</th><th>回合</th><th>步区间</th><th>权重</th><th>生效步号</th></tr></thead>
         <tbody id="frag-rows"></tbody>
       </table>
+      </div>
     </section>
   </div>
 
@@ -114,22 +134,56 @@
     <section>
       <h2>② 训练器 · 抽批</h2>
       <div class="row">
-        <div><label>批大小</label><input id="batch" type="number" value="4" min="1" max="128" /></div>
+        <div><label>批大小</label><input id="batch" type="number" value="12" min="1" max="128" /></div>
       </div>
       <div class="actions">
         <button class="primary" id="btn-sample">抽取一批</button>
+        <button id="btn-sample-multi">连抽 10 批</button>
         <button id="btn-state">刷新状态</button>
       </div>
-      <div class="hint">按同一时刻的片段权重带放回抽样；无片段时提示继续采集。</div>
+      <div class="hint">按同一时刻的片段权重带放回抽样；无片段时提示继续采集。每批（含全部可抽片段与权重快照）自动进入换档核查窗口，最多保留最近 100 个有样本的批次。</div>
       <pre id="sample-log">等待操作…</pre>
     </section>
 
     <section>
+      <h2>④ 换档核查 · 实抽 vs 两种期望</h2>
+      <div class="row">
+        <div><label>换档前档位（方向起点）</label><input id="shift-from" type="text" value="1" placeholder="如 1" /></div>
+        <div><label>换档后档位（方向终点）</label><input id="shift-to" type="text" value="2" placeholder="如 2" /></div>
+        <div><label>最近批数（1..100）</label><input id="shift-recent" type="number" value="10" min="1" max="100" /></div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btn-shift-query">查询逐批对照</button>
+      </div>
+      <div class="hint">匹配规则：片段内只要有<b>相邻两步</b>的档位依次等于“换档前 → 换档后”，该次抽中就计 1 次；同一片段被抽中多次则逐次计数。两种期望都以<b>当批全部可抽片段</b>为准：加权期望 = 批大小 × 匹配片段权重和 / 当批总权重；等权期望 = 批大小 × 匹配片段数 / 可抽片段数。</div>
+      <div class="metrics">
+        <div class="metric"><b id="sq-batches">0 / 0</b><span>窗口批数 / 历史保留批数</span></div>
+        <div class="metric"><b id="sq-actual">0</b><span>实抽命中次数（逐次）</span></div>
+        <div class="metric"><b id="sq-ew">0.00</b><span>按当批权重的期望次数</span></div>
+        <div class="metric"><b id="sq-eq">0.00</b><span>等权抽样的期望次数</span></div>
+      </div>
+      <div id="sq-diagnosis">抽批后填写换档方向与最近批数，点击“查询逐批对照”。</div>
+      <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>批次</th><th>时刻</th><th class="num">批量</th><th class="num">可抽 N</th>
+          <th class="num">含换档 k</th><th class="num">实抽</th>
+          <th class="num">加权期望</th><th class="num">等权期望</th>
+        </tr></thead>
+        <tbody id="shift-rows"></tbody>
+      </table>
+      </div>
+      <pre id="shift-log">等待查询…</pre>
+    </section>
+
+    <section>
       <h2>操作耗时</h2>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>时刻</th><th>操作</th><th>耗时</th></tr></thead>
         <tbody id="timing-rows"></tbody>
       </table>
+      </div>
     </section>
   </div>
 </main>
@@ -139,6 +193,7 @@ const $ = (id) => document.getElementById(id);
 const timingRows = $("timing-rows");
 let stepCursor = 0;      // 下次“再入池一步”的步号
 let currentEpisode = null;
+let lastShiftQuery = null; // 最近一次换档查询参数，抽批后自动刷新
 
 async function call(method, path, body) {
   const started = performance.now();
@@ -169,7 +224,7 @@ function addTiming(path, serverText, clientMs) {
 }
 
 function refreshState() {
-  return call("GET", "/api/state?fragment_limit=200").then((s) => {
+  return call("GET", "/api/state?fragment_limit=2000").then((s) => {
     $("m-steps").textContent = s.buffered_steps;
     $("m-frags").textContent = s.fragment_count;
     $("m-cap").textContent = s.capacity;
@@ -204,15 +259,24 @@ async function ingestEpisode() {
     if (!Number.isInteger(start) || start < 0) throw new Error("起始步号需为非负整数");
     if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error("步数需为 1..200");
     const tb0 = Number($("tb").value), ta0 = Number($("ta").value);
-    const mode = $("mode").value.trim();
+    const modeRaw = $("mode").value.trim();
+    const modeToRaw = $("mode-to").value.trim();
+    const shiftAtRaw = $("shift-at").value.trim();
+    const shiftAt = shiftAtRaw === "" ? null : Number(shiftAtRaw);
+    if (modeToRaw !== "") {
+      if (shiftAt === null || !Number.isInteger(shiftAt) || shiftAt < 0 || shiftAt >= count) {
+        throw new Error("填写了换档后档位时，换档起始步需为 0..步数-1 的整数");
+      }
+    }
     const reward = Number($("reward").value);
     const doneFlag = $("done").value === "1";
     const steps = [];
     for (let i = 0; i < count; i += 1) {
+      const useShift = modeToRaw !== "" && i >= shiftAt;
       steps.push({
         episode_id: ep,
         step_index: start + i,
-        chiller_mode: parseMode(mode),
+        chiller_mode: parseMode(useShift ? modeToRaw : modeRaw),
         temp_before: tb0 - i * 0.1,
         temp_after: ta0 - i * 0.1,
         reward,
@@ -256,13 +320,82 @@ async function ingestOneStep() {
   } catch (e) { $("ingest-log").textContent = `失败：${e.message}`; }
 }
 
+// 换档演示剧本：8 个四步片段，其中 2 个含 1→2，其余为同档或其它方向换档。
+const SHIFT_DEMO_SCENARIOS = [
+  { modes: [1, 1, 2, 2], target: true },   // 1→2 出现在相邻对 (1,2)
+  { modes: [1, 2, 2, 3], target: true },   // 1→2 出现在相邻对 (0,1)
+  { modes: [3, 3, 3, 3], boost: true },
+  { modes: [2, 2, 3, 3], boost: true },   // 含 2→3
+  { modes: [2, 3, 3, 3], boost: true },    // 含 2→3
+  { modes: [3, 3, 2, 2], boost: true },   // 含 3→2
+  { modes: [2, 2, 2, 2] },
+  { modes: [3, 2, 2, 2] },                 // 含 3→2
+];
+
+async function loadShiftDemo() {
+  try {
+    const stamp = Date.now();
+    const reweight = $("demo-reweight").checked;
+    const boostReports = [];
+    let totalSteps = 0;
+    let totalFrags = 0;
+    const targetIds = [];
+    for (let k = 0; k < SHIFT_DEMO_SCENARIOS.length; k += 1) {
+      const sc = SHIFT_DEMO_SCENARIOS[k];
+      const ep = `shift-demo-${stamp}-${k}`;
+      const steps = sc.modes.map((mode, i) => ({
+        episode_id: ep,
+        step_index: i,
+        chiller_mode: mode,
+        temp_before: 26 - i * 0.1,
+        temp_after: 25.4 - i * 0.1,
+        reward: 0.1,
+        done: i === sc.modes.length - 1,
+      }));
+      const res = await call("POST", "/api/steps/batch", steps);
+      totalSteps += res.accepted;
+      totalFrags += res.fragments_created;
+      const ids = res.results.flatMap((r) => r.fragments_created).map((f) => f.fragment_id);
+      if (sc.target) targetIds.push(...ids);
+      if (reweight && sc.boost) {
+        for (const fid of ids) {
+          boostReports.push({ fragment_id: fid, td_error: 4.99, update_step: 1 });
+        }
+      }
+    }
+    let rwInfo = "";
+    if (boostReports.length) {
+      const rw = await call("POST", "/api/td-errors/batch", { reports: boostReports });
+      rwInfo = `；已回填 ${rw.applied} 个非目标片段，权重升至 5.00（|TD|=4.99 + 0.01）`;
+    }
+    $("ingest-log").textContent =
+      `换档演示数据已入池：${SHIFT_DEMO_SCENARIOS.length} 个回合 / ${totalSteps} 步 / ${totalFrags} 个片段，` +
+      `其中 ${targetIds.length} 个含 1→2（另有 6 个不含）${rwInfo}。\n` +
+      `下一步：把批大小设为 12，点“连抽 10 批”，再点“查询逐批对照”（方向 1→2，最近 10 批）。`;
+    $("shift-from").value = "1";
+    $("shift-to").value = "2";
+    $("shift-recent").value = "10";
+    await refreshState();
+    if (targetIds.length) $("fid").value = targetIds[0];
+  } catch (e) {
+    $("ingest-log").textContent = `载入换档演示失败：${e.message}`;
+  }
+}
+
 async function resetAll() {
   try {
     await call("POST", "/api/reset");
-    stepCursor = 0; currentEpisode = null;
-    $("ingest-log").textContent = "缓冲池已清空";
+    stepCursor = 0; currentEpisode = null; lastShiftQuery = null;
+    $("ingest-log").textContent = "缓冲池与批次核查窗口已清空（窗口从空开始）";
     $("sample-log").textContent = "等待操作…";
     $("error-log").textContent = "等待操作…";
+    $("shift-log").textContent = "等待查询…";
+    $("shift-rows").innerHTML = "";
+    $("sq-diagnosis").textContent = "清池后窗口为空：抽批并查询后这里显示逐批对照。";
+    $("sq-batches").textContent = "0 / 0";
+    $("sq-actual").textContent = "0";
+    $("sq-ew").textContent = "0.00";
+    $("sq-eq").textContent = "0.00";
     await refreshState();
   } catch (e) { $("ingest-log").textContent = `失败：${e.message}`; }
 }
@@ -277,7 +410,7 @@ async function drawBatch() {
       return;
     }
     const lines = [
-      `批大小 ${res.batch_size}，可抽片段 ${res.pool_size}，权重合计 ${res.total_weight.toFixed(4)}`,
+      `批次 #${res.batch_id}：批大小 ${res.batch_size}，可抽片段 ${res.pool_size}，权重合计 ${res.total_weight.toFixed(4)}`,
       ...res.samples.map((s) => {
         const traj = s.trajectory.map((t) => `  步${t.step_index} 档${t.chiller_mode} ` +
           `${t.temp_before}→${t.temp_after}℃ r=${t.reward}${t.done ? " 末步" : ""}`).join("\n");
@@ -286,7 +419,130 @@ async function drawBatch() {
     ];
     $("sample-log").textContent = lines.join("\n\n");
     $("fid").value = res.samples[0].fragment_id;
+    await refreshState();
+    if (lastShiftQuery) {
+      try { await queryShift(true); } catch { /* 自动刷新失败不影响抽批结果 */ }
+    }
   } catch (e) { $("sample-log").textContent = `失败：${e.message}`; }
+}
+
+async function drawBatchesMulti() {
+  const size = Number($("batch").value);
+  if (!Number.isInteger(size) || size < 1) {
+    $("sample-log").textContent = "批大小需为正整数";
+    return;
+  }
+  const btn = $("btn-sample-multi");
+  btn.disabled = true;
+  try {
+    let last = null;
+    for (let i = 0; i < 10; i += 1) {
+      last = await call("POST", "/api/samples", { batch_size: size });
+      if (last.waiting_for_data) break;
+    }
+    if (last && last.waiting_for_data) {
+      $("sample-log").textContent = `${last.message}（连抽中止）`;
+    } else if (last) {
+      $("sample-log").textContent =
+        `已连续抽取 10 批（每批 ${size}），最近一批 #${last.batch_id}：可抽片段 ${last.pool_size}，权重合计 ${last.total_weight.toFixed(3)}。`;
+      $("fid").value = last.samples[0].fragment_id;
+    }
+    await refreshState();
+    if (lastShiftQuery) {
+      try { await queryShift(true); } catch { /* ignore */ }
+    }
+  } catch (e) {
+    $("sample-log").textContent = `失败：${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function shiftDiagnosis(res) {
+  const s = res.summary;
+  if (!res.window_size) return res.message || "暂无批次记录，请先抽批。";
+  const pF = (s.match_fragment_share * 100).toFixed(1);
+  const pW = (s.match_weight_share * 100).toFixed(1);
+  const parts = [
+    `最近 ${res.window_size} 批共 ${s.total_draws} 次抽中机会：含 ${res.query.from_mode}→${res.query.to_mode} 换档的片段占当批全部可抽片段的 ${pF}%（轨迹存量），这些片段的当批权重合计占比 ${pW}%。`,
+    `合计实抽命中 ${s.actual_hits} 次；按当批权重期望 ${s.expected_weighted_hits.toFixed(2)} 次；等权期望 ${s.expected_equal_hits.toFixed(2)} 次。`,
+  ];
+  const verdicts = [];
+  if (s.match_fragment_share <= 0.2) verdicts.push("该方向片段在轨迹中本来就少");
+  if (s.match_weight_share < s.match_fragment_share * 0.8) {
+    verdicts.push("匹配片段权重相对偏低，加权抽样会比等权更少抽到");
+  }
+  if (s.expected_weighted_hits > 0) {
+    const ratio = s.actual_hits / s.expected_weighted_hits;
+    if (ratio < 0.5) verdicts.push("实抽明显低于加权期望，可增加批数/批大小以降低抽样波动");
+    else if (ratio > 1.5) verdicts.push("实抽明显高于加权期望，通常是小样本波动");
+    else verdicts.push("实抽与加权期望量级一致");
+  }
+  if (verdicts.length) parts.push(`判读：${verdicts.join("；")}。`);
+  return parts.join("\n");
+}
+
+function renderShiftReport(res) {
+  const s = res.summary;
+  $("sq-batches").textContent = `${res.window_size} / ${res.history_size}`;
+  $("sq-actual").textContent = String(s.actual_hits);
+  $("sq-ew").textContent = s.expected_weighted_hits.toFixed(2);
+  $("sq-eq").textContent = s.expected_equal_hits.toFixed(2);
+  $("sq-diagnosis").textContent = shiftDiagnosis(res);
+
+  const tbody = $("shift-rows");
+  tbody.innerHTML = "";
+  let sumN = 0, sumK = 0;
+  for (const r of res.batches) {
+    sumN += r.pool_size;
+    sumK += r.matching_fragments;
+    const tr = document.createElement("tr");
+    tr.title = `批次 #${r.batch_id} 的命中抽次位置（1-based）：${r.hit_draw_positions.join(", ") || "无"}`;
+    tr.innerHTML =
+      `<td>#${r.batch_id}</td>` +
+      `<td>${new Date(r.created_at * 1000).toLocaleTimeString()}</td>` +
+      `<td class="num">${r.batch_size}</td>` +
+      `<td class="num">${r.pool_size}</td>` +
+      `<td class="num">${r.matching_fragments}<span class="dim">/${r.pool_size}</span></td>` +
+      `<td class="num hit">${r.actual_hits}</td>` +
+      `<td class="num">${r.expected_weighted.toFixed(2)}</td>` +
+      `<td class="num">${r.expected_equal.toFixed(2)}</td>`;
+    tbody.appendChild(tr);
+  }
+  if (res.batches.length) {
+    const trt = document.createElement("tr");
+    trt.className = "total-row";
+    trt.innerHTML =
+      `<td colspan="3">合计（${res.window_size} 批）</td>` +
+      `<td class="num">${sumN}</td><td class="num">${sumK}</td>` +
+      `<td class="num hit">${s.actual_hits}</td>` +
+      `<td class="num">${s.expected_weighted_hits.toFixed(2)}</td>` +
+      `<td class="num">${s.expected_equal_hits.toFixed(2)}</td>`;
+    tbody.appendChild(trt);
+  }
+  $("shift-log").textContent = res.window_size
+    ? `查询方向 ${res.query.from_mode} → ${res.query.to_mode}，最近 ${res.query.recent_batches} 批（窗口内 ${res.window_size} 批，历史保留 ${res.history_size} 批，上限 ${res.history_capacity}）。\n` +
+      `每行期望均按该批抽中时刻冻结的全部可抽片段与权重重算；TD 回写/FIFO 淘汰不改变旧批数字。`
+    : (res.message || "暂无批次记录。");
+}
+
+async function queryShift(silent) {
+  const fromRaw = $("shift-from").value.trim();
+  const toRaw = $("shift-to").value.trim();
+  const recent = Number($("shift-recent").value);
+  if (fromRaw === "" || toRaw === "") throw new Error("请填写换档前档位和换档后档位");
+  if (!Number.isInteger(recent) || recent < 1 || recent > 100) {
+    throw new Error("最近批数需为 1..100 的整数");
+  }
+  const body = {
+    from_mode: parseMode(fromRaw),
+    to_mode: parseMode(toRaw),
+    recent_batches: recent,
+  };
+  lastShiftQuery = body;
+  const res = await call("POST", "/api/shift-query", body);
+  renderShiftReport(res);
+  return res;
 }
 
 async function sendError(sameStep) {
@@ -311,10 +567,15 @@ async function sendError(sameStep) {
 $("btn-ingest").onclick = ingestEpisode;
 $("btn-step").onclick = ingestOneStep;
 $("btn-clear").onclick = resetAll;
-$("btn-sample").onclick = drawBatch;
+$("btn-demo-shift").onclick = () => loadShiftDemo();
+$("btn-sample").onclick = () => drawBatch().catch((e) => { $("sample-log").textContent = `失败：${e.message}`; });
+$("btn-sample-multi").onclick = () => drawBatchesMulti();
 $("btn-state").onclick = () => refreshState().catch((e) => { $("sample-log").textContent = `失败：${e.message}`; });
 $("btn-error").onclick = () => sendError(false);
 $("btn-error-retry").onclick = () => sendError(true);
+$("btn-shift-query").onclick = () => queryShift(false).catch((e) => {
+  $("shift-log").textContent = `查询失败：${e.message}`;
+});
 
 refreshState().catch(() => {});
 </script>

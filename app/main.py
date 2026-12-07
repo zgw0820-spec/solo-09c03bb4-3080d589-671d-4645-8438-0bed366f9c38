@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .replay import EpisodeSequenceError, ReplayBuffer
+from .replay import MAX_HISTORY_BATCHES, EpisodeSequenceError, ReplayBuffer
 from .settings import settings
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -78,6 +78,39 @@ class ErrorBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reports: list[ErrorReport] = Field(min_length=1, max_length=100_000)
+
+
+class ShiftQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_mode: int | str = Field(
+        description="换档前档位：匹配片段中相邻两步里较早一步的 chiller_mode"
+    )
+    to_mode: int | str = Field(
+        description="换档后档位：匹配片段中相邻两步里较晚一步的 chiller_mode"
+    )
+    recent_batches: int = Field(
+        default=10,
+        ge=1,
+        le=MAX_HISTORY_BATCHES,
+        description=f"查看最近多少个有样本的批次（最多 {MAX_HISTORY_BATCHES}）",
+    )
+
+
+def parse_mode_param(raw: str) -> int | float | str:
+    """Parse a query-string gear level the same way the demo page does.
+
+    Numeric text becomes an int/float (so ``?from_mode=2`` matches a step
+    reported as ``chiller_mode: 2``); anything else stays a label string.
+    """
+    text = raw.strip()
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    if math.isfinite(number):
+        return int(number) if number.is_integer() else number
+    return text
 
 
 @app.middleware("http")
@@ -161,6 +194,47 @@ def draw_batch(request: SampleRequest) -> dict[str, Any]:
             started,
         )
     return _timed(result, started)
+
+
+@app.post("/api/shift-query", summary="换档方向逐批核查（JSON 入参）")
+def shift_query(request: ShiftQueryRequest) -> dict[str, Any]:
+    started = time.perf_counter()
+    report = buffer.shift_report(
+        request.from_mode, request.to_mode, request.recent_batches
+    )
+    return _timed(report, started)
+
+
+@app.get("/api/shift-analysis", summary="换档方向逐批核查（查询参数）")
+def shift_analysis(
+    from_mode: str = Query(..., min_length=1, description="换档前档位"),
+    to_mode: str = Query(..., min_length=1, description="换档后档位"),
+    recent_batches: int = Query(
+        default=10,
+        ge=1,
+        le=MAX_HISTORY_BATCHES,
+        description=f"查看最近多少个有样本的批次（最多 {MAX_HISTORY_BATCHES}）",
+    ),
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    report = buffer.shift_report(
+        parse_mode_param(from_mode), parse_mode_param(to_mode), recent_batches
+    )
+    return _timed(report, started)
+
+
+@app.get("/api/shift-stats", summary="换档方向逐批核查（/api/shift-analysis 别名）")
+def shift_stats(
+    from_mode: str = Query(..., min_length=1, description="换档前档位"),
+    to_mode: str = Query(..., min_length=1, description="换档后档位"),
+    recent_batches: int = Query(
+        default=10,
+        ge=1,
+        le=MAX_HISTORY_BATCHES,
+        description=f"查看最近多少个有样本的批次（最多 {MAX_HISTORY_BATCHES}）",
+    ),
+) -> dict[str, Any]:
+    return shift_analysis(from_mode=from_mode, to_mode=to_mode, recent_batches=recent_batches)
 
 
 @app.post("/api/td-errors", summary="回写单条 TD 误差")

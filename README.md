@@ -3,6 +3,10 @@
 FastAPI 训练回放服务：采集器按回合上报换档前后水温、冷机档位、奖励与结束标记，
 服务把同回合的连续步拼成片段，训练器按权重抽批、回写 TD 误差调整权重。
 
+针对“某类换档片段很少被抽到”的排查需求，服务额外提供**换档方向逐批核查**：
+抽批后填写换档前/后档位与最近批数，逐批对照实抽次数、按当批冻结权重计算的
+期望次数与等权期望次数，从而区分“轨迹里本来就少”还是“权重太低”。
+
 ## 启动
 
 ```bash
@@ -58,6 +62,35 @@ python -m pytest tests -q
   `probability = weight / 总权重`。
 - 没有可抽片段时返回 `samples: []` 和 `waiting_for_data: true`，提示继续采集。
 
+### 换档方向逐批核查（定位“某类换档很少被抽到”）
+
+- 每次成功抽批（确有样本）都会冻结一条批次记录：批次号、时间、批大小、抽批当时
+  **全部可抽片段**的编号/权重/每步 `chiller_mode` 序列，以及本次逐次抽中的
+  片段编号（带放回重复保留）。
+- 核查窗口最多保留最近 **100 个有样本的批次**；空抽（`waiting_for_data`）不占
+  窗口。`POST /api/reset` 清池时窗口一并清空、批次号重新从 1 开始。
+- 查询接口（网页“④ 换档核查”区使用 POST 版本）：
+  - `POST /api/shift-query`，body：
+    `{"from_mode": 1, "to_mode": 2, "recent_batches": 10}`；
+  - `GET /api/shift-analysis?from_mode=1&to_mode=2&recent_batches=10`
+    （查询参数里的数字文本按数字档位解析，`"2档"` 这类标签按字符串精确匹配）。
+  - `recent_batches` 取值 1..100，默认 10。
+- 匹配口径：片段内只要存在**相邻两步**的档位依次等于 `from_mode → to_mode`
+  （方向有序），该次抽中即计 1 次；同一片段在一批中被抽中多次则逐次计数
+  （响应行内 `hit_draw_positions` 给出命中的抽次位置）。
+- 每批一行对照：
+  - `actual_hits`：实抽命中次数；
+  - `expected_weighted`：按**当批全部可抽片段的冻结权重**计算，
+    `batch_size × Σ(匹配片段权重) / Σ(全部可抽片段权重)`；
+  - `expected_equal`：等权抽样期望，
+    `batch_size × 匹配片段数 / 可抽片段数`。
+  - `summary` 给出窗口合计与 `actual_rate` / `weighted_expected_rate` /
+    `equal_expected_rate`，以及 `match_fragment_share`（匹配片段占比，反映
+    轨迹存量）和 `match_weight_share`（匹配片段权重占比，反映权重高低）。
+- 旧批不可变：批次快照在抽批锁内一次性构建并入队，之后 TD 回写改权重、FIFO
+  淘汰删片段都不会改变旧批的核对结果。抽批与查询可并发；查询只读取已完整入队
+  的批次记录。
+
 ### TD 误差回写
 
 - `POST /api/td-errors`，body `{"fragment_id", "td_error", "update_step"}`；
@@ -73,11 +106,19 @@ python -m pytest tests -q
 
 ### 状态与演示
 
-- `GET /api/state?fragment_limit=N`：容量、池内步数、片段数、各片段权重等。
+- `GET /api/state?fragment_limit=N`：容量、池内步数、片段数、各片段权重、
+  `batch_history_size`（当前核查窗口批数）等。
 - `GET /api/fragments/{id}`：单个片段详情。
-- `POST /api/reset`：清空缓冲池（演示/测试用）。
-- `GET /`：演示网页，可样例入池、抽批、回填误差，并显示每次操作耗时
-  （服务端 `elapsed_ms` 与浏览器往返耗时）。
+- `POST /api/reset`：清空缓冲池与换档核查窗口（演示/测试用）。
+- `GET /`：演示网页，可：
+  - 用“换档后档位 / 换档起始步”生成含指定方向相邻换档对的样例回合，或点
+    “一键载入换档演示数据”载入 8 个片段的剧本（2 个含 `1→2`，4 个非目标
+    片段被回填高 TD 抬到权重 5.0，另 4 个权重 1.0），直接复现“轨迹少 +
+    权重低”的对比；
+  - 抽取一批或“连抽 10 批”、回填误差、刷新状态；
+  - 在“④ 换档核查”填写换档前后档位与最近批数，查看逐批实抽/加权期望/等权
+    期望对照表、合计与自动判读；抽批后若已查询过会自动刷新对照表；
+  - 显示每次操作耗时（服务端 `elapsed_ms` 与浏览器往返耗时）。
 
 所有响应带 `X-Process-Time-Ms` 响应头；JSON 响应内另有 `elapsed_ms`。
 
@@ -90,14 +131,20 @@ python -m pytest tests -q
 ## 目录
 
 ```
-app/main.py      FastAPI 路由、请求模型、耗时中间件
-app/replay.py    回放池、片段拼装、加权抽样、TD 误差权重
+app/main.py      FastAPI 路由、请求模型、耗时中间件、换档核查 API
+app/replay.py    回放池、片段拼装、加权抽样、TD 权重、批次冻结快照与换档核对
 app/settings.py  BUFFER_CAPACITY 等环境配置
-static/index.html 演示网页（无外部依赖）
-tests/           28 个用例（片段/容量/抽样/回写/并发/API）
-Dockerfile, docker-compose.yml
+static/index.html 演示网页（无外部依赖，含换档样例生成与逐批对照表）
+tests/           43 个用例（原有 29 + 换档核查 14）
+pytest.ini       测试配置（pythonpath=.）
+Dockerfile, docker-compose.yml, .dockerignore
+DELIVERY.md      本次交付说明：做了什么、测得什么、未完成项
 ```
 
 ## 实测结果与未完成项
 
-见交付说明（本次运行环境无 Docker 守护进程，容器启动未实测）。
+见 [DELIVERY.md](DELIVERY.md)：全部 43 个 pytest 用例通过；用与容器相同的
+uvicorn 启动方式做了完整 HTTP 端到端核对与并发抽批/查询压测。本环境无
+Docker 守护进程与 docker CLI，`docker compose up --build` 未在本机实际运行
+（compose YAML 与 Dockerfile 步骤已逐项核对，依赖按锁定版本在 Python 3.11
+虚拟环境安装并运行成功，锁定包均声明支持 Python 3.12 基础镜像）。

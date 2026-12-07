@@ -21,15 +21,44 @@ order, and any fragment that loses a step disappears from the pool.
 from __future__ import annotations
 
 import itertools
+import math
 import random
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 FRAGMENT_LEN = 4
 INITIAL_WEIGHT = 1.0
 ERROR_WEIGHT_BASE = 0.01
+
+#: 回放页的换档核查窗口最多保留多少个“有样本的批次”。
+MAX_HISTORY_BATCHES = 100
+
+
+def mode_key(value: Any) -> tuple[str, Any]:
+    """Canonical key for a chiller mode.
+
+    Gear levels may arrive as numbers (``2``) or labels (``"2档"``); numeric
+    strings like ``"2"`` are treated as the same gear as ``2`` so the replay
+    page's text inputs and the collector's typed payloads agree.
+    """
+    if isinstance(value, bool):
+        return ("number", float(value))
+    if isinstance(value, (int, float)):
+        return ("number", float(value))
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            number = float(text)
+        except ValueError:
+            return ("string", text)
+        if math.isfinite(number):
+            return ("number", number)
+        return ("string", text)
+    return ("value", str(value))
 
 
 @dataclass
@@ -80,6 +109,48 @@ class EpisodeSequenceError(ValueError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class PopEntry:
+    """Frozen description of one drawable fragment at batch time.
+
+    ``modes`` is the fragment's per-step ``chiller_mode`` sequence in arrival
+    order; shift matching only needs adjacent pairs of this sequence.
+    """
+
+    fragment_id: int
+    weight: float
+    modes: tuple[Any, ...]
+
+    def matches_shift(self, key_from: tuple[str, Any], key_to: tuple[str, Any]) -> bool:
+        """True if any adjacent step pair is exactly the directed shift."""
+        for i in range(len(self.modes) - 1):
+            if (
+                mode_key(self.modes[i]) == key_from
+                and mode_key(self.modes[i + 1]) == key_to
+            ):
+                return True
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRecord:
+    """Immutable, point-in-time record of one drawn batch.
+
+    The full eligible population (ids, weights and mode sequences) is frozen
+    here, so later TD write-backs or FIFO evictions cannot change how the batch
+    is checked against a shift direction.  ``draw_ids`` keeps every sampled
+    occurrence in draw order (repeats included).
+    """
+
+    batch_id: int
+    created_at: float
+    batch_size: int
+    pool_size: int
+    total_weight: float
+    population: tuple[PopEntry, ...]
+    draw_ids: tuple[int, ...]
+
+
 class ReplayBuffer:
     """Thread-safe FIFO replay buffer with weighted fragment sampling."""
 
@@ -101,6 +172,11 @@ class ReplayBuffer:
         self._fragments: dict[int, Fragment] = {}
         self._fragment_count_by_episode: dict[str, int] = {}
         self._next_frag_id = 1
+        # Frozen per-batch snapshots for the shift-analysis window.  Only
+        # batches that actually produced samples are appended; the deque is
+        # trimmed to the newest MAX_HISTORY_BATCHES of them.
+        self._batch_history: deque[BatchRecord] = deque()
+        self._next_batch_id = 1
         self._stats: dict[str, int] = {
             "steps_received": 0,
             "steps_evicted": 0,
@@ -111,6 +187,8 @@ class ReplayBuffer:
             "errors_reported": 0,
             "weights_updated": 0,
             "errors_skipped": 0,
+            "batch_history_evicted": 0,
+            "shift_queries": 0,
         }
 
     # ------------------------------------------------------------------ ingest
@@ -293,10 +371,13 @@ class ReplayBuffer:
             probabilities = [f.weight / total for f in chosen]
             self._stats["batches_drawn"] += 1
             self._stats["fragments_sampled"] += batch_size
+            record = self._record_batch(batch_size, eligible, total, chosen)
             return {
+                "batch_id": record.batch_id,
                 "batch_size": batch_size,
                 "pool_size": len(eligible),
                 "total_weight": total,
+                "history_size": len(self._batch_history),
                 "samples": [
                     {
                         "fragment_id": f.fragment_id,
@@ -310,6 +391,200 @@ class ReplayBuffer:
                     for f, p in zip(chosen, probabilities)
                 ],
             }
+
+    def _record_batch(
+        self,
+        batch_size: int,
+        eligible: list[Fragment],
+        total_weight: float,
+        chosen: list[Fragment],
+    ) -> BatchRecord:
+        """Freeze the draw-time population and append one complete batch.
+
+        Must be called while holding ``self._lock``.  The record is fully
+        built before it enters the history deque, so a concurrent query can
+        only ever observe complete batches.
+        """
+        population = tuple(
+            PopEntry(
+                fragment_id=f.fragment_id,
+                weight=f.weight,
+                modes=tuple(step.chiller_mode for step in f.steps),
+            )
+            for f in eligible
+        )
+        record = BatchRecord(
+            batch_id=self._next_batch_id,
+            created_at=time.time(),
+            batch_size=batch_size,
+            pool_size=len(eligible),
+            total_weight=total_weight,
+            population=population,
+            draw_ids=tuple(f.fragment_id for f in chosen),
+        )
+        self._next_batch_id += 1
+        self._batch_history.append(record)
+        while len(self._batch_history) > MAX_HISTORY_BATCHES:
+            self._batch_history.popleft()
+            self._stats["batch_history_evicted"] += 1
+        return record
+
+    # ------------------------------------------------------------- shift check
+    def shift_report(
+        self, from_mode: Any, to_mode: Any, recent_batches: int = 10
+    ) -> dict[str, Any]:
+        """Compare observed shift hits with both expectations batch by batch.
+
+        For every one of the most recent ``recent_batches`` *recorded* batches
+        the frozen draw-time population is re-checked:
+
+        * ``actual_hits``        - sampled occurrences whose fragment contains
+                                   an adjacent ``from_mode -> to_mode`` pair
+                                   (a repeated fragment counts each time);
+        * ``expected_weighted``  - batch_size * (matching weight / total weight)
+                                   using that batch's frozen weights;
+        * ``expected_equal``     - batch_size * (matching fragments / all
+                                   drawable fragments) for equal-weight draws.
+
+        Both expectations are computed against the whole eligible population of
+        the batch, never only the samples that happened to be drawn.
+        """
+        if isinstance(recent_batches, bool) or not isinstance(recent_batches, int):
+            raise ValueError("recent_batches must be an integer")
+        if not 1 <= recent_batches <= MAX_HISTORY_BATCHES:
+            raise ValueError(
+                f"recent_batches must be between 1 and {MAX_HISTORY_BATCHES}, "
+                f"got {recent_batches}"
+            )
+        key_from = mode_key(from_mode)
+        key_to = mode_key(to_mode)
+
+        with self._lock:
+            history = list(self._batch_history)
+            self._stats["shift_queries"] += 1
+
+        window = history[-recent_batches:]
+        rows: list[dict[str, Any]] = []
+        sum_actual = 0
+        sum_expected_weighted = 0.0
+        sum_expected_equal = 0.0
+        sum_draws = 0
+        sum_population_slots = 0
+        sum_matching_slots = 0
+        sum_pool_weight = 0.0
+        sum_matching_weight = 0.0
+
+        for record in window:
+            match_by_id: dict[int, bool] = {}
+            matching_fragments = 0
+            matching_weight = 0.0
+            for entry in record.population:
+                hit = entry.matches_shift(key_from, key_to)
+                match_by_id[entry.fragment_id] = hit
+                if hit:
+                    matching_fragments += 1
+                    matching_weight += entry.weight
+
+            actual_hits = 0
+            hit_positions: list[int] = []
+            for position, fragment_id in enumerate(record.draw_ids, start=1):
+                if match_by_id.get(fragment_id, False):
+                    actual_hits += 1
+                    hit_positions.append(position)
+
+            population_size = len(record.population)
+            total_weight = record.total_weight
+            expected_weighted = (
+                record.batch_size * matching_weight / total_weight
+                if total_weight > 0
+                else 0.0
+            )
+            expected_equal = (
+                record.batch_size * matching_fragments / population_size
+                if population_size > 0
+                else 0.0
+            )
+
+            sum_actual += actual_hits
+            sum_expected_weighted += expected_weighted
+            sum_expected_equal += expected_equal
+            sum_draws += record.batch_size
+            sum_population_slots += population_size
+            sum_matching_slots += matching_fragments
+            sum_pool_weight += total_weight
+            sum_matching_weight += matching_weight
+
+            rows.append(
+                {
+                    "batch_id": record.batch_id,
+                    "created_at": record.created_at,
+                    "created_at_iso": datetime.fromtimestamp(record.created_at)
+                    .astimezone()
+                    .isoformat(timespec="seconds"),
+                    "batch_size": record.batch_size,
+                    "pool_size": population_size,
+                    "total_weight": total_weight,
+                    "matching_fragments": matching_fragments,
+                    "matching_weight": matching_weight,
+                    "match_fragment_ratio": (
+                        matching_fragments / population_size
+                        if population_size
+                        else 0.0
+                    ),
+                    "match_weight_ratio": (
+                        matching_weight / total_weight if total_weight > 0 else 0.0
+                    ),
+                    "actual_hits": actual_hits,
+                    "hit_draw_positions": hit_positions,
+                    "expected_weighted": expected_weighted,
+                    "expected_equal": expected_equal,
+                }
+            )
+
+        return {
+            "query": {
+                "from_mode": from_mode,
+                "to_mode": to_mode,
+                "recent_batches": recent_batches,
+                "from_mode_key": list(key_from),
+                "to_mode_key": list(key_to),
+            },
+            "history_capacity": MAX_HISTORY_BATCHES,
+            "history_size": len(history),
+            "window_size": len(window),
+            "batches": rows,
+            "summary": {
+                "total_draws": sum_draws,
+                "actual_hits": sum_actual,
+                "expected_weighted_hits": sum_expected_weighted,
+                "expected_equal_hits": sum_expected_equal,
+                "actual_rate": (sum_actual / sum_draws) if sum_draws else 0.0,
+                "weighted_expected_rate": (
+                    sum_expected_weighted / sum_draws if sum_draws else 0.0
+                ),
+                "equal_expected_rate": (
+                    sum_expected_equal / sum_draws if sum_draws else 0.0
+                ),
+                "match_fragment_share": (
+                    sum_matching_slots / sum_population_slots
+                    if sum_population_slots
+                    else 0.0
+                ),
+                "match_weight_share": (
+                    sum_matching_weight / sum_pool_weight
+                    if sum_pool_weight > 0
+                    else 0.0
+                ),
+            },
+            "message": (
+                ""
+                if window
+                else "还没有已完成且含样本的批次：请先在“抽批”区抽取至少一批，再查询换档对照。"
+            ),
+        }
+
+    # Convenience alias for callers that prefer the "stats" naming.
+    shift_stats = shift_report
 
     # ------------------------------------------------------------------ errors
     def report_error(
@@ -377,6 +652,8 @@ class ReplayBuffer:
                 "total_fragment_weight": sum(
                     f.weight for f in self._fragments.values()
                 ),
+                "batch_history_size": len(self._batch_history),
+                "batch_history_capacity": MAX_HISTORY_BATCHES,
                 "stats": dict(self._stats),
             }
             if fragment_limit > 0:
@@ -415,9 +692,15 @@ class ReplayBuffer:
         Fragment ids stay monotonic across resets: a trainer holding an id
         from before the reset must never have its report aliased onto a new
         fragment that reuses the id.
+
+        The shift-analysis window is part of the pool view: clearing the pool
+        also drops every frozen batch record and restarts batch numbering, so
+        the next query starts from an empty window.
         """
         with self._lock:
             self._records.clear()
             self._episodes.clear()
             self._fragments.clear()
             self._fragment_count_by_episode.clear()
+            self._batch_history.clear()
+            self._next_batch_id = 1
